@@ -185,12 +185,12 @@ def append_transactions_to_sheet(transactions: list[dict]) -> int:
     existing_keys = set()
     for row in existing[1:]:
         if len(row) >= 6:
-            # 날짜_출처_금액_내역
-            existing_keys.add(f"{row[0]}_{row[2]}_{row[4]}_{row[5]}")
+            # 날짜_출처_금액_내역 (공백 무시 — email_parser._dedup_key와 같은 규칙)
+            existing_keys.add(f"{row[0]}_{row[2]}_{row[4]}_" + re.sub(r"\s+", "", row[5]))
 
     new_rows = []
     for tx in transactions:
-        key = f"{tx['날짜']}_{tx['출처']}_{tx['금액']}_{tx['내역']}"
+        key = f"{tx['날짜']}_{tx['출처']}_{tx['금액']}_" + re.sub(r"\s+", "", str(tx["내역"]))
         if key in existing_keys:
             continue
         existing_keys.add(key)
