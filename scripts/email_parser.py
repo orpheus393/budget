@@ -61,6 +61,8 @@ SENDER_PATTERNS = {
     "토스페이먼츠": ["bill@bill-mail.tosspayments.com", "tosspayments.com"],
     "나이스정보통신": ["nice_customer@nicepg.co.kr"],
     "헥토파이낸셜": ["noreply@hecto.co.kr"],
+    "NHN KCP": ["kcp.co.kr"],
+    "이지페이": ["easypay.co.kr"],
 }
 
 # 파싱 대상 이메일이 들어 있을 수 있는 폴더 (검색 대상)
@@ -348,6 +350,86 @@ def parse_merchant(text: str, source: str) -> str:
             if value:
                 return value[:50]
     return "알 수 없음"
+
+
+def parse_pg_receipt(source: str, subject: str, body: str) -> dict | None:
+    """결제대행사(나이스·KCP·이지페이) 카드 영수증 메일 → 구조화된 dict.
+
+    쿠팡이 결제마다 셋 중 하나로 보내므로 셋을 다 읽어야 한 카드의 내역이 된다.
+    반환: {날짜, 금액, 카드사, 승인번호, 상점, 상품, 취소, 남은금액} / 형식이 다르면 None.
+    금액은 처음 결제액, 남은금액은 취소 반영 뒤 금액(결제 메일이면 금액과 같다).
+    """
+    text = re.sub(r"\s+", " ", body)
+
+    def find(pattern):
+        m = re.search(pattern, text)
+        return m.group(1).strip() if m else ""
+
+    def won(pattern):
+        return normalize_statement_amount(find(pattern + r" ?([\d,]+) ?원"))
+
+    def day(label):  # 2026-07-01 / 2026/07/01 / 2026년 07월 01일
+        m = re.search(label + r" (\d{4})(?:-|/|년 )(\d\d)(?:-|/|월 )(\d\d)", text)
+        return "-".join(m.groups()) if m else ""
+
+    cancelled = "취소" in subject
+    if source == "나이스정보통신":
+        paid = won(r"(?<!잔여 )(?<!취소 )결제 ?금액")
+        left = won(r"잔여 결제 ?금액") if cancelled else paid
+        issuer = find(r"결제수단 \S+(?: 취소)?\(([^)]+)\)")
+        shop, item = find(r"상점명 (.+?) 사업자"), find(r"상품명 (.+?) 결제일시")
+        when = day("결제일시")
+    elif source == "NHN KCP":
+        paid = won(r"결제금액")
+        left = (won(r"취소가능금액") or 0) if cancelled else paid
+        issuer = find(r"카드종류 (\S+)")
+        shop, item = find(r"구매상점명 (.+?) 주문상품명"), find(r"주문상품명 (.+?) 사이트주소")
+        when = day("결제일시")
+    elif source == "이지페이":
+        paid = won(r"상품금액")
+        left = paid
+        if cancelled and paid is not None:
+            left = paid - (won(r"(?<!기 )취소금액") or paid) - (won(r"기 취소금액") or 0)
+        issuer = find(r"결제기관 (\S+)")
+        shop, item = find(r"상호 (.+?) 사이트"), find(r"상품명 (.+?) (?:결제|취소)일시")
+        when = day("(?:결제|취소)일시")
+    else:
+        return None
+
+    approval = find(r"승인번호 (\d+)")
+    if not (paid and approval and issuer and when) or left is None:
+        return None
+    return {"날짜": when, "금액": paid, "카드사": issuer, "승인번호": approval,
+            "상점": shop, "상품": item, "취소": cancelled, "남은금액": max(left, 0)}
+
+
+PG_RECEIPT_SOURCES = ("나이스정보통신", "NHN KCP", "이지페이")
+
+
+def pg_receipt_to_transaction(receipt: dict, source: str) -> dict | None:
+    """영수증 dict → 거래. 명세서로 따로 들어오는 카드(현대·BC)면 None."""
+    issuer = receipt["카드사"]
+    if "현대" in issuer or "비씨" in issuer or "BC" in issuer.upper():
+        return None
+    # KB카드는 명세서가 링크로만 와서(2026-08~) 영수증이 유일한 수집 경로다.
+    return {
+        "날짜": receipt["날짜"],
+        "시간": "",
+        "출처": "KB카드" if "국민" in issuer else source,
+        "유형": "출금",
+        "금액": receipt["금액"],
+        "내역": f"{receipt['상점']} - {receipt['상품']}"[:80],
+        "카테고리": guess_category(receipt["상점"], "출금"),
+        "원문": f"{source} 영수증 | {_approval_tag(receipt['승인번호'])}",
+        "입력경로": f"자동:{source}",
+        "승인번호": receipt["승인번호"],
+        "취소": receipt["취소"],
+        "남은금액": receipt["남은금액"],
+    }
+
+
+def _approval_tag(approval: str) -> str:
+    return f"승인번호 {approval}"
 
 
 def _clean_merchant_value(value: str) -> str:
@@ -1853,6 +1935,21 @@ def process_folder(mail, folder: str, hours: int, dest_folders: dict,
                 body = get_email_body(msg)
                 full_text = subject + "\n" + body
 
+                if source in PG_RECEIPT_SOURCES:
+                    receipt = parse_pg_receipt(source, subject, body)
+                    if receipt is None:
+                        print(f"  · 영수증 형식 인식 실패: [{source}] {subject[:50]}")
+                        continue
+                    tx = pg_receipt_to_transaction(receipt, source)
+                    if tx is None:
+                        print(f"  · 카드 명세서로 수집되는 결제라 건너뜀: {subject[:50]}")
+                        continue
+                    transactions.append(tx)
+                    if ENABLE_EMAIL_CLEANUP and "처리완료" in dest_folders:
+                        if defer_move(mail, folder, eid, dest_folders["처리완료"]):
+                            moved["거래"] += 1
+                    continue
+
                 amount = parse_amount(full_text)
                 if amount is None:
                     print(f"  · 금액 파싱 실패: [{source}] {subject[:50]}")
@@ -2364,17 +2461,27 @@ def save_to_sheets(transactions: list):
 
     existing = ws.get_all_values()
     existing_keys = set()
+    approvals = set()  # 카드 영수증은 승인번호로 중복 판정 (부분취소로 금액이 바뀔 수 있음)
     for row in existing[1:]:
+        m = re.search(r"승인번호 \d+", row[7]) if len(row) >= 8 else None
+        if m:
+            approvals.add(m.group(0))
         if len(row) >= 6:
             # 날짜_출처_금액_내역
             existing_keys.add(_dedup_key(row[0], row[2], row[4], row[5]))
 
     new_rows = []
     for tx in transactions:
-        key = _dedup_key(tx["날짜"], tx["출처"], tx["금액"], tx["내역"])
-        if key in existing_keys:
-            continue
-        existing_keys.add(key)
+        if tx.get("승인번호"):
+            tag = _approval_tag(tx["승인번호"])
+            if tx["취소"] or tag in approvals:
+                continue
+            approvals.add(tag)
+        else:
+            key = _dedup_key(tx["날짜"], tx["출처"], tx["금액"], tx["내역"])
+            if key in existing_keys:
+                continue
+            existing_keys.add(key)
         # email_parser는 cron에서만 실행 → 전부 자동 수집. tx가 명시 안 하면 "자동:{출처}".
         path = tx.get("입력경로") or f"자동:{tx['출처']}"
         new_rows.append([
@@ -2388,7 +2495,32 @@ def save_to_sheets(transactions: list):
         print(f"✅ {len(new_rows)}개 거래 저장 완료")
     else:
         print("중복 없음, 새 거래 없음")
+    apply_cancellations(ws, [tx for tx in transactions if tx.get("취소")])
     return len(new_rows)
+
+
+def apply_cancellations(ws, cancels: list) -> int:
+    """취소 영수증을 원래 결제 행에 반영: 전액취소는 행 삭제, 부분취소는 남은 금액으로.
+
+    카드 명세서도 취소분을 뺀 금액만 청구하므로 같은 결과가 된다. 장부에 없는
+    결제의 취소는 지출로 잡힌 적이 없으니 할 일이 없다.
+    """
+    applied = 0
+    for tx in cancels:
+        tag = _approval_tag(tx["승인번호"])
+        for i, row in enumerate(ws.get_all_values(), start=1):
+            if len(row) < 8 or not re.search(rf"{tag}(?!\d)", row[7]):
+                continue
+            if tx["남은금액"] == 0:
+                ws.delete_rows(i)
+            elif int(float(row[4])) > tx["남은금액"]:
+                ws.update_cell(i, 5, tx["남은금액"])
+            else:
+                break  # 이미 반영됨
+            applied += 1
+            print(f"↩️ 취소 반영: {row[0]} {row[5][:30]} {row[4]}원 → {tx['남은금액']}원")
+            break
+    return applied
 
 
 def build_summary_email(saved_count: int, total_moved: dict,
