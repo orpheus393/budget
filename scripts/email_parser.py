@@ -300,7 +300,10 @@ def parse_amount(text: str) -> int | None:
 
 def parse_transaction_type(text: str, source: str | None = None) -> str:
     if source in ("나이스정보통신", "토스페이먼츠", "헥토파이낸셜", "네이버페이"):
-        if "취소" in text or "환불" in text:
+        # 제목(첫 줄)만 본다. 정상 결제 메일도 본문 하단에 '취소/환불 문의는
+        # 판매자에게' 안내가 있어, 본문까지 보면 모든 결제가 입금이 된다.
+        subject = text.split("\n", 1)[0]
+        if "취소" in subject or "환불" in subject:
             return "입금"
         return "출금"
     # 입금 키워드 우선 (환불/취소 포함)
@@ -505,6 +508,69 @@ _NON_TX_SUBJECT_KEYWORDS = (
     "비밀번호", "보안", "위험자산", "투자 위험", "고지서",
     "프로모션", "추첨", "당첨자",
 )
+
+
+_HYUNDAI_ROW_RE = re.compile(r"new UseDesc\((.*?)\);", re.DOTALL)
+_JS_STRING_RE = re.compile(r"'((?:[^'\\]|\\.)*)'")
+
+
+def parse_hyundai_statement_html(html_text: str) -> list[dict]:
+    """현대카드 이메일 명세서 HTML에서 거래 목록 추출.
+
+    건별 내역은 HTML 표가 아니라(표는 비어 있음) 자바스크립트 배열에 있다:
+      new UseDesc(loop, 'YYMMDD','본인|가족', f('카드'), f('가맹점'), '이용금액',
+                  '할부개월','회차','결제원금','수수료','잔여원금', ...)
+
+    금액은 수동 업로드(parse_hyundai_file)와 같은 기준인 **결제원금**(이번 달
+    청구분, 음수는 할인·환불)을 쓴다. 명세서의 '총합계'와 맞지 않으면 포맷이
+    바뀐 것이므로 틀린 금액을 넣지 않고 빈 목록을 돌려준다.
+    """
+    transactions = []
+    total = None
+    parsed_sum = 0
+    seen = {}
+    for raw in _HYUNDAI_ROW_RE.findall(html_text):
+        f = [html_module.unescape(v).strip() for v in _JS_STRING_RE.findall(raw)]
+        if len(f) < 8:
+            continue
+        merchant = f[3]
+        principal = normalize_statement_amount(f[7])
+        if principal is None:
+            continue
+        if not re.fullmatch(r"\d{6}", f[0]):
+            if merchant.startswith("총합계"):
+                total = principal
+            continue
+        parsed_sum += principal
+        if principal == 0:  # 상품권 청구할인 표시행, 이월된 취소 등
+            continue
+
+        date = f"20{f[0][:2]}-{f[0][2:4]}-{f[0][4:]}"
+        # 저장 시 중복 판정이 날짜·금액·내역이라, 할부 2회차부터와 같은 날 같은
+        # 금액의 별개 결제는 내역으로 구분해야 버려지지 않는다.
+        if f[5].isdigit() and f[6].isdigit() and int(f[6]) >= 2:
+            merchant = f"{merchant} (할부 {f[6]}/{f[5]})"
+        key = (date, principal, merchant)
+        seen[key] = seen.get(key, 0) + 1
+        if seen[key] > 1:
+            merchant = f"{merchant} ({seen[key]}번째)"
+
+        tx_type = "입금" if principal < 0 else "출금"
+        transactions.append({
+            "날짜": date,
+            "시간": "",
+            "출처": "현대카드",
+            "유형": tx_type,
+            "금액": abs(principal),
+            "내역": merchant,
+            "카테고리": "환불/캐시백" if principal < 0 else guess_category(merchant, tx_type),
+            "원문": f"현대카드 명세서 | {f[1]} {f[2]}",
+        })
+
+    if transactions and parsed_sum != total:
+        print(f"    ⚠️ 현대카드 명세서 합계 불일치 (건별 {parsed_sum:,} / 총합계 {total}) — 저장하지 않음")
+        return []
+    return transactions
 
 
 def is_non_transaction_subject(subject: str) -> bool:
@@ -1771,7 +1837,7 @@ def process_folder(mail, folder: str, hours: int, dest_folders: dict,
         # 별도 패스에서 처리한다.
         if source == "BC카드" and is_statement_email(subject):
             continue
-        if source == "KB카드" and is_statement_email(subject):
+        if source in ("KB카드", "현대카드") and is_statement_email(subject):
             continue
         # 카뱅 '거래내역 엑셀' 내보내기도 전용 패스(process_kakao_exports) 몫.
         # 거래 메일 이동을 저장 뒤로 미루므로, 한 메일은 한 패스만 읽어야 한다.
@@ -1796,6 +1862,10 @@ def process_folder(mail, folder: str, hours: int, dest_folders: dict,
                     continue
 
                 tx_type = parse_transaction_type(full_text, source)
+                # 현대카드로 결제한 토스 영수증은 카드 명세서로도 들어온다 → 한 번만.
+                if source == "토스페이먼츠" and re.search(r"결제카드\s*현대", full_text):
+                    print(f"  · 현대카드 명세서로 수집되는 결제라 건너뜀: {subject[:50]}")
+                    continue
                 merchant = parse_merchant(full_text, source)
                 category = guess_category(merchant, tx_type)
 
@@ -1882,7 +1952,20 @@ def prepare_dest_folders(mail) -> dict:
 
 
 def process_kb_statements(mail, folders: list, dest_folders: dict) -> tuple:
-    """KB국민카드 이메일 명세서 HTML 처리. (transactions, moved_count) 반환.
+    """KB국민카드 이메일 명세서 HTML 처리. (transactions, moved_count) 반환."""
+    return _process_html_statements(mail, folders, dest_folders,
+                                    "KB", "kbcard", parse_kb_email_html)
+
+
+def process_hyundai_statements(mail, folders: list, dest_folders: dict) -> tuple:
+    """현대카드 이메일 명세서 HTML 처리. (transactions, moved_count) 반환."""
+    return _process_html_statements(mail, folders, dest_folders,
+                                    "현대카드", "hyundaicard", parse_hyundai_statement_html)
+
+
+def _process_html_statements(mail, folders: list, dest_folders: dict,
+                             label: str, sender: str, parse) -> tuple:
+    """HTML 카드 명세서 공통 처리. (transactions, moved_count) 반환.
 
     KB 명세서는 본문 HTML에 거래가 임베드되거나, '명세서 재발송' 메일의
     경우 본문은 안내문일 뿐이고 거래는 첨부 HTML(.html)에 들어있다.
@@ -1898,10 +1981,10 @@ def process_kb_statements(mail, folders: list, dest_folders: dict) -> tuple:
             status, _ = mail.select(f'"{folder}"', readonly=False)
             if status != "OK":
                 continue
-            _, data = mail.search(None, f'(SINCE "{since}" FROM "kbcard")')
+            _, data = mail.search(None, f'(SINCE "{since}" FROM "{sender}")')
             eids = data[0].split() if data and data[0] else []
         except Exception as exc:
-            print(f"KB 명세서 검색 실패 ({folder}): {exc}")
+            print(f"{label} 명세서 검색 실패 ({folder}): {exc}")
             continue
 
         for eid in eids:
@@ -1910,7 +1993,7 @@ def process_kb_statements(mail, folders: list, dest_folders: dict) -> tuple:
                 msg = email.message_from_bytes(msg_data[0][1])
                 subject = decode_str(msg.get("Subject", ""))
             except Exception as exc:
-                print(f"KB 명세서 FETCH 실패 (eid={eid}): {exc}")
+                print(f"{label} 명세서 FETCH 실패 (eid={eid}): {exc}")
                 continue
 
             if not is_statement_email(subject):
@@ -1946,17 +2029,17 @@ def process_kb_statements(mail, folders: list, dest_folders: dict) -> tuple:
                         pass
 
             if not html_candidates:
-                print(f"  · KB 명세서 HTML 없음 (본문·첨부): {subject[:60]}")
+                print(f"  · {label} 명세서 HTML 없음 (본문·첨부): {subject[:60]}")
                 continue
 
-            print(f"  · KB 명세서 후보 {len(html_candidates)}개: {subject[:60]}")
+            print(f"  · {label} 명세서 후보 {len(html_candidates)}개: {subject[:60]}")
             kb_txs = []
             chosen_label = None
-            for label, html_text in html_candidates:
-                txs = parse_kb_email_html(html_text)
+            for origin, html_text in html_candidates:
+                txs = parse(html_text)
                 if txs:
                     kb_txs = txs
-                    chosen_label = label
+                    chosen_label = origin
                     break
 
             if kb_txs:
@@ -1966,13 +2049,13 @@ def process_kb_statements(mail, folders: list, dest_folders: dict) -> tuple:
                     if defer_move(mail, folder, eid, dest_folders["처리완료"]):
                         moved_count += 1
             else:
-                print("    → 추출 0건. KB HTML 포맷 변경 가능성, 로그 확인 필요")
+                print(f"    → 추출 0건. {label} HTML 포맷 변경 가능성, 로그 확인 필요")
 
         if ENABLE_EMAIL_CLEANUP:
             try:
                 mail.expunge()
             except Exception as exc:
-                print(f"KB 명세서 EXPUNGE 실패 ({folder}): {exc}")
+                print(f"{label} 명세서 EXPUNGE 실패 ({folder}): {exc}")
 
     return transactions, moved_count
 
@@ -2253,6 +2336,12 @@ def _open_workbook_backend():
     return gc.open_by_key(GOOGLE_SHEET_ID)
 
 
+def _dedup_key(date, source, amount, merchant) -> str:
+    """중복 판정 키. 내역의 공백은 무시 — 현대카드는 같은 거래를 엑셀에선
+    'KCP - Apple', 명세서에선 'KCP-Apple'로 적는다."""
+    return f"{date}_{source}_{amount}_" + re.sub(r"\s+", "", str(merchant))
+
+
 def save_to_sheets(transactions: list):
     import gspread
 
@@ -2278,11 +2367,11 @@ def save_to_sheets(transactions: list):
     for row in existing[1:]:
         if len(row) >= 6:
             # 날짜_출처_금액_내역
-            existing_keys.add(f"{row[0]}_{row[2]}_{row[4]}_{row[5]}")
+            existing_keys.add(_dedup_key(row[0], row[2], row[4], row[5]))
 
     new_rows = []
     for tx in transactions:
-        key = f"{tx['날짜']}_{tx['출처']}_{tx['금액']}_{tx['내역']}"
+        key = _dedup_key(tx["날짜"], tx["출처"], tx["금액"], tx["내역"])
         if key in existing_keys:
             continue
         existing_keys.add(key)
@@ -2311,12 +2400,13 @@ def build_summary_email(saved_count: int, total_moved: dict,
     보내 소음이 되지 않게 저장 0건 + 이벤트 0건이면 안 보낸다.
     """
     events = {k: v for k, v in (total_moved or {}).items()
-              if v and k in ("명세서", "KB명세서", "카뱅내보내기", "보금자리론")}
+              if v and k in ("명세서", "KB명세서", "현대카드명세서", "카뱅내보내기", "보금자리론")}
     if saved_count <= 0 and not events:
         return None, None
 
     lines = [f"저장된 거래: {saved_count}건 (파싱 {parsed_count}건, 중복 제외 후)"]
     label = {"명세서": "BC카드 명세서", "KB명세서": "KB카드 명세서",
+             "현대카드명세서": "현대카드 명세서",
              "카뱅내보내기": "카카오뱅크 내보내기", "보금자리론": "보금자리론 회차"}
     for k, v in events.items():
         lines.append(f"· {label.get(k, k)}: {v}건 처리")
@@ -2377,7 +2467,7 @@ def build_cleanup_summary(cleanup_log: dict, total_moved: dict) -> str:
         lines.append("정리할 비거래 메일 없음")
     # 거래/명세서 처리 요약
     tx_moved = total_moved.get("거래", 0)
-    stmt = total_moved.get("명세서", 0) + total_moved.get("KB명세서", 0)
+    stmt = total_moved.get("명세서", 0) + total_moved.get("KB명세서", 0) + total_moved.get("현대카드명세서", 0)
     if tx_moved or stmt:
         lines.append(f"💳 거래 알림 {tx_moved}건 + 명세서 {stmt}건 → 처리완료 폴더")
     lines.append("─" * 40)
@@ -2424,6 +2514,14 @@ def main():
         total_moved["KB명세서"] = kb_moved
     except Exception as exc:
         print(f"KB 명세서 처리 실패: {exc}")
+
+    # 현대카드 이메일 명세서 HTML 별도 패스
+    try:
+        hd_txs, hd_moved = process_hyundai_statements(mail, IMAP_FOLDERS, dest_folders)
+        all_transactions.extend(hd_txs)
+        total_moved["현대카드명세서"] = hd_moved
+    except Exception as exc:
+        print(f"현대카드 명세서 처리 실패: {exc}")
 
     # 카카오뱅크 '거래내역 엑셀' 내보내기 별도 패스
     # 사용자가 앱에서 '내보내기 → 이메일'만 누르면 첨부를 자동 수집.

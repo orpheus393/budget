@@ -4,7 +4,7 @@
 email_parser.py를 실행한다. 카드 명세서·카뱅 내보내기 메일을
 로컬 SQLite(data/budget.db)에 저장 (STORAGE=sqlite 자동 설정).
 
-    python scripts/run_local_fetch.py            # 기본 26시간 lookback
+    python scripts/run_local_fetch.py            # 마지막 성공 이후 전부 (최소 26시간)
     python scripts/run_local_fetch.py 720        # 30일치 일회 수집
 
 Windows 작업 스케줄러 등록 (매일 09:00, PC 켜져 있을 때):
@@ -16,9 +16,56 @@ import os
 import subprocess
 import sys
 import tomllib
-from datetime import datetime
+from datetime import date, datetime
 
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+LOG_DIR = os.path.join(REPO_ROOT, "logs")
+
+# 마지막 거래가 이보다 오래된 출처는 '비어 있음'으로 알린다. 카드 명세서는 전월
+# 이용분이 다음 달 10일쯤 와서 정상이어도 40일 가까이 비므로 그보다 길게 잡는다.
+STALE_DAYS = 45
+STALE_MARK = "🕳️ 오래 빈 출처"
+STALE_SOURCES = ("현대카드", "KB카드", "BC카드(신용)", "BC카드(체크)",
+                 "IBK기업은행", "카카오뱅크")
+
+
+def _past_logs(log_dir: str) -> list:
+    """[(실행 시각, 내용)] 최신순."""
+    out = []
+    for name in sorted(os.listdir(log_dir), reverse=True) if os.path.isdir(log_dir) else []:
+        try:
+            at = datetime.strptime(name, "fetch_%Y%m%d_%H%M%S.log")
+        except ValueError:
+            continue
+        with open(os.path.join(log_dir, name), encoding="utf-8", errors="replace") as f:
+            out.append((at, f.read()))
+    return out
+
+
+def catch_up_hours(logs: list, now: datetime) -> int:
+    """마지막으로 성공한 실행 이후를 모두 덮는 시간. PC가 꺼져 며칠 걸렀어도
+    그 사이 온 메일을 다음 실행이 읽는다 (최소 26시간, 최대 30일)."""
+    for at, text in logs:
+        if "완료!" in text:
+            return min(max(int((now - at).total_seconds() // 3600) + 3, 26), 720)
+    return 26
+
+
+def find_stale_sources(db_path: str, today: date) -> list:
+    """[(출처, 마지막 거래일)] — STALE_DAYS 넘게 새 거래가 없는 출처."""
+    import json
+    import sqlite3
+
+    con = sqlite3.connect(db_path)
+    try:
+        row = con.execute("SELECT data FROM worksheets WHERE name='거래내역'").fetchone()
+    finally:
+        con.close()
+    last = {}
+    for r in (json.loads(row[0])[1:] if row else []):
+        last[r[2]] = max(last.get(r[2], ""), r[0])
+    return [(s, last[s]) for s in STALE_SOURCES
+            if s in last and (today - date.fromisoformat(last[s])).days > STALE_DAYS]
 
 
 def main():
@@ -45,7 +92,9 @@ def main():
         "DB_PATH", os.path.join(REPO_ROOT, "data", "budget.db")))
     env["ENABLE_EMAIL_CLEANUP"] = str(secrets.get("ENABLE_EMAIL_CLEANUP", "true"))
     env["EMAIL_SUMMARY"] = str(secrets.get("EMAIL_SUMMARY", "true"))
-    env["LOOKBACK_HOURS"] = sys.argv[1] if len(sys.argv) > 1 else "26"
+    past_logs = _past_logs(LOG_DIR)
+    env["LOOKBACK_HOURS"] = (sys.argv[1] if len(sys.argv) > 1
+                             else str(catch_up_hours(past_logs, datetime.now())))
     env["STATEMENT_LOOKBACK_DAYS"] = "35"
 
     if not env.get("NAVER_EMAIL") or not env.get("NAVER_APP_PW"):
@@ -61,11 +110,17 @@ def main():
     output = (result.stdout or "") + (result.stderr or "")
     print(output, end="")
 
+    # 수집이 '성공'해도 새 거래가 안 들어오는 출처가 있으면 일주일에 한 번 알린다.
+    if result.returncode == 0:
+        try:
+            output += notify_stale(past_logs, env)
+        except Exception as exc:
+            output += f"빈 출처 점검 실패 (수집은 정상): {exc}\n"
+
     # 작업 스케줄러로 돌면 화면 출력이 사라진다. 실패를 나중에 추적할 수 있게
     # 항상 로그로 남긴다 (조용한 실패 방지).
-    log_dir = os.path.join(REPO_ROOT, "logs")
-    os.makedirs(log_dir, exist_ok=True)
-    log_path = os.path.join(log_dir, f"fetch_{datetime.now():%Y%m%d_%H%M%S}.log")
+    os.makedirs(LOG_DIR, exist_ok=True)
+    log_path = os.path.join(LOG_DIR, f"fetch_{datetime.now():%Y%m%d_%H%M%S}.log")
     with open(log_path, "w", encoding="utf-8") as f:
         f.write(output)
     print(f"📝 로그: {log_path}")
@@ -160,6 +215,26 @@ def notify_failure(output: str, log_path: str, env: dict) -> None:
     print(f"🔔 실패 알림 — 화면: {'표시' if shown else '실패'}, 메일: {'발송' if sent else '실패'}")
     if not (shown or sent):
         print("⚠️ 알림 두 경로 모두 실패. 로그 파일을 직접 확인하세요.")
+
+
+def notify_stale(past_logs: list, env: dict) -> str:
+    """오래 빈 출처를 화면·메일로 알리고 로그에 남길 문구를 반환 (없으면 "")."""
+    now = datetime.now()
+    if any(STALE_MARK in text for at, text in past_logs if (now - at).days < 7):
+        return ""
+    stale = find_stale_sources(env["DB_PATH"], now.date())
+    if not stale:
+        return ""
+    body = "\n".join(f"· {s}: 마지막 거래 {d}" for s, d in stale)
+    shown = _toast("가계부에 안 들어오는 출처가 있어요", ", ".join(s for s, _ in stale))
+    sent = _mail("⚠️ [가계부] 오래 비어 있는 출처",
+                 f"{STALE_DAYS}일 넘게 새 거래가 없습니다.\n\n{body}\n\n"
+                 "카드사·은행에서 거래내역 엑셀을 받아 내 메일로 보내면 다음 수집이 "
+                 "넣습니다.", env)
+    text = (f"{STALE_MARK} — 화면: {'표시' if shown else '실패'}, "
+            f"메일: {'발송' if sent else '실패'}\n{body}\n")
+    print(text, end="")
+    return text
 
 
 if __name__ == "__main__":
