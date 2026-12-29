@@ -10,6 +10,7 @@
 Windows 작업 스케줄러 (매일 09:00)
     → scripts/run_local_fetch.py → 네이버 이메일 파싱
         · 월간 카드 명세서 자동 수집: BC카드 PDF, KB국민카드 HTML, 현대카드 HTML
+        · 카드 영수증 메일(나이스·NHN KCP·이지페이) — KB카드 쿠팡 결제, 취소 반영
         · 카카오뱅크 '거래내역 엑셀' 내보내기 첨부 자동 수집
         · 보금자리론 안내, (도착 시) 은행 통지 메일
     → SQLite 저장 (data/budget.db)
